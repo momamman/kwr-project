@@ -8,6 +8,7 @@
 | **Scope** | Full static review of HTML/JS/CSS, Supabase schema migrations, print/report/alert modules |
 | **Method** | Manual code reading and targeted searches. No runtime tests were executed (the local Node install is broken — `libsimdjson` missing — so `node --check` could not run; syntax review was done by reading). |
 | **Deliverable** | Analysis only — no application code changed |
+| **Tracked work items** | [`ISSUES.md`](ISSUES.md) — prioritized checklist with IDs and acceptance criteria |
 
 ---
 
