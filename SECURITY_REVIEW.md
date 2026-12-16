@@ -175,18 +175,69 @@
 
 | ID | Area | Severity | Status |
 |----|------|----------|--------|
-| C1 | Database access control (RLS) | Critical | Open |
-| C2 | Authentication (demo bypass) | Critical | Open |
-| C3 | Authorization (privilege escalation) | Critical | Open |
+| C1 | Database access control (RLS) | Critical | **Fixed** 2026-12-16 (migration 05 applied) |
+| C2 | Authentication (demo bypass) | Critical | **Fixed** 2026-12-08 |
+| C3 | Authorization (privilege escalation) | Critical | **Fixed** 2026-12-16 (role lock + signup hardening) |
 | H1 | Authorization (money/approvals) | High | Open |
 | H2 | Financial integrity | High | Open |
-| H3 | Audit logging | High | Open |
-| H4 | Data exposure (PII) | High | Open |
-| H5 | Supply chain / CSP | High | Open |
+| H3 | Audit logging | High | **Fixed** 2026-12-16 (`log_audit` RPC) |
+| H4 | Data exposure (PII) | High | **Fixed** 2026-12-16 (anon access revoked) |
+| H5 | Supply chain / CSP | High | **Mitigated** 2026-12-08 |
 | M1 | Functional — invoice status | Medium | Open |
 | M2 | Scalability — order pagination | Medium | Open |
 | M3 | Input validation | Medium | Open |
 | M4 | Secrets/config management | Medium | Open |
 | M5 | Return-review integrity | Medium | Open |
-| M6 | Settings integrity | Medium | Open |
+| M6 | Settings integrity | Medium | **Fixed** 2026-12-16 |
 | L1–L8 | Hygiene / maintainability | Low | Open |
+
+---
+
+## Remediation log
+
+### 2026-12-08 — plan steps 1–4
+
+| Step | Change | Status |
+|---|---|---|
+| 1 | Forensics script `db/security/01_forensics.sql` (read-only) + dashboard checklist | **Awaiting operator run** |
+| 2 | Demo bypass removed from `auth.js`, `login.js`, `palette.js`, `app.js`, `index.html`, `login.html`; stale `kwr_demo_user` purged on load/logout; cache-busters bumped | **Code fixed** — **live `disable_signup` is still `false`**; turn it OFF in the Supabase dashboard (see `db/security/README.md`) |
+| 3 | Verification script `db/security/02_verify_rls.sql` (RLS state, policies, grants, trigger) | **Awaiting operator run** — a 2026-12-08 anon-key probe already confirmed C1 is live (row counts returned for all six tables) |
+| 4 | CDN scripts pinned + SRI (Chart.js 4.6.3, supabase-js 2.120.0, qrcode-generator 1.4.4); CSP meta tag on all pages; `_headers` with CSP/HSTS/`frame-ancestors`/`nosniff`/`Referrer-Policy`/`Permissions-Policy` | **Mitigated** — confirm the headers are actually served by the host |
+
+New findings recorded during this pass (see conversation / to be folded in):
+N1 unused `get_current_user_role()`, N2 sequence/RPC grants to `anon`,
+N3 seed customer PII in `js/state.js`, N4 `handle_new_user` fires on UPDATE,
+N5 admin knows user passwords, N6 no login throttle/audit, N7 no security
+headers (now added), N8 customer screenshots committed to git,
+N9 no tests/lint/CI, N10 CDN failure has no fallback.
+
+Still required before this is "done": step 5 (RLS rewrite) is the only thing
+that closes C1/C3/H4. Steps 2 and 4 reduce exposure but do not make the
+publishable anon key safe.
+
+### 2026-12-15 — steps 1–3 outputs received; step 5 written
+
+- Forensics Q1–Q4, Q8, Q9 reviewed: no `super_admin` exists; two `admin`
+  accounts (`admin@kwr.com`, `test@kwr.com`) to be confirmed by the owner;
+  37 audit rows from the demo identity between 17–26 Nov 2026; two RETURNED
+  orders awaiting payout (not tampering); sequences not burned.
+- RLS check Q3 confirmed C1 live on all 7 tables, plus **policy drift** not in
+  the migrations: `orders` (`Users can insert/view orders`), `customers`
+  (`Allow all`, `Users can insert/view customers`), `profiles`
+  (`Public profiles are viewable by everyone`).
+- Wrote `db/migrations/05_harden_rls.sql` (drops all policies, revokes anon,
+  role policies, role lock, `log_audit()` RPC, hardened signup trigger).
+- Updated `js/state.js` `logAuditAction()` to call the `log_audit` RPC.
+  **Pending operator application.**
+
+
+### 2026-12-16 — migration 05 applied and verified
+
+- Operator ran `db/migrations/05_harden_rls.sql` successfully.
+- Live probe with the public anon key now returns **HTTP 401 / 42501
+  (permission denied)** on `profiles`, `orders`, `audit_logs`, `app_settings`,
+  `reminder_log`, `inventory_catalog` and `customers`. C1 is closed.
+- `disable_signup` is now **true** (C2 entry point closed).
+- Remaining: deploy updated `js/state.js` (`log_audit` RPC), test each role,
+  then step 6 (server-side money/state transitions) and step 7 (admin-only user
+  creation).

@@ -4,6 +4,8 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="referrer" content="strict-origin-when-cross-origin" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' https://cdn.jsdelivr.net; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; img-src 'self' data: blob:; connect-src 'self' https://zqqnoowtzijxxkmfphlk.supabase.co wss://zqqnoowtzijxxkmfphlk.supabase.co; object-src 'none'; base-uri 'self'; form-action 'self'" />
   <title>Kitchenware Rentals — ERP & Order Management System</title>
   <link rel="icon" type="image/svg+xml" href="src/favicon.svg" />
   <link rel="apple-touch-icon" href="src/apple-touch-icon.png" />
@@ -12,7 +14,7 @@
   <link
     href="https://fonts.googleapis.com/css2?family=Outfit:wght@400;500;600;700;800&family=Playfair+Display:ital,wght@0,600;0,700;1,600&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap"
     rel="stylesheet">
-  <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.6.3/dist/chart.umd.js" integrity="sha384-TX/f1lZ1ZdNiOfK82U+1WdqZ2ROz/gZ1YoyFc8Dpf0ufPTgbFQHjAG1Ef1U5hGGo" crossorigin="anonymous"></script>
 
   <link rel="stylesheet" href="css/main.css?v=69" />
 </head>
@@ -39,15 +41,7 @@
           <span id="user-role-badge" class="role-badge">USER</span>
         </div>
         <div class="demo-switcher-bar">
-          <span class="demo-switcher-label">Switch Demo:</span>
-          <button data-action="demo" data-role="super_admin" class="demo-btn demo-btn-super">👑 Super Admin</button>
-          <button data-action="demo" data-role="data_entry" class="demo-btn demo-btn-data">📝 Data
-            Entry</button>
-          <button data-action="demo" data-role="invoicing" class="demo-btn demo-btn-invoice">🧾
-            Invoicing</button>
-          <button data-action="demo" data-role="analyst" class="demo-btn demo-btn-analyst">📊
-            Analyst</button>
-          <a href="admin-users.html" id="admin-panel-link" class="demo-link">⚙️
+          <a href="admin-users.html" id="admin-panel-link" class="demo-link" style="display: none;">⚙️
             Manage Users</a>
           <button data-action="logout" class="demo-btn demo-btn-logout">Logout</button>
         </div>
@@ -1150,21 +1144,21 @@
   <section id="printSheet" class="print-sheet" aria-hidden="true"></section>
 
   <!-- Scripts -->
-  <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.120.0/dist/umd/supabase.js" integrity="sha384-52qrr4g2otI6DO3GY9aVkrMvpcIQmZsUFXzMF3SqV/x7cWDxfdXmNBaNj1lio1MV" crossorigin="anonymous"></script>
   <script src="js/db.js?v=69"></script>
-  <script src="js/auth.js?v=71"></script>
+  <script src="js/auth.js?v=72"></script>
 
   <script src="js/utils.js?v=69"></script>
-  <script src="js/state.js?v=71"></script>
+  <script src="js/state.js?v=72"></script>
   <script src="js/invoices.js?v=71"></script>
   <script src="js/legacy.js?v=71"></script>
   <script src="js/charts.js?v=69"></script>
-  <script src="https://cdn.jsdelivr.net/npm/qrcode-generator@1.4.4/qrcode.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/qrcode-generator@1.4.4/qrcode.js" integrity="sha384-8FWZA6BGMXhsfO+BLtrJK0We6gg5o1JyO8xQm6peWDEUs17ACA5ziE/NIAkl9z2k" crossorigin="anonymous"></script>
   <script src="js/print.js?v=71"></script>
   <script src="js/report.js?v=71"></script>
 <script src="js/alerts.js?v=1"></script>
-  <script src="js/palette.js?v=69"></script>
-  <script src="js/app.js?v=71"></script>
+  <script src="js/palette.js?v=72"></script>
+  <script src="js/app.js?v=72"></script>
 </body>
 
 </html>

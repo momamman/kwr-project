@@ -11,13 +11,6 @@ const PALETTE_TABS = [
   { tab: 'deposits', label: 'Refundable Deposits', icon: '💳', meta: 'Payouts', keywords: 'deposit refund payout caution admin' }
 ];
 
-const PALETTE_DEMO_ROLES = [
-  { role: 'super_admin', label: 'Switch demo: Super Admin', icon: '👑' },
-  { role: 'invoicing', label: 'Switch demo: Invoicing', icon: '🧾' },
-  { role: 'data_entry', label: 'Switch demo: Data Entry', icon: '📝' },
-  { role: 'analyst', label: 'Switch demo: Analyst', icon: '📊' }
-];
-
 let paletteItems = [];
 let paletteIndex = 0;
 let paletteReturnFocus = null;
@@ -49,15 +42,6 @@ function paletteActionCommands() {
       run: () => { window.location.href = 'admin-users.html'; }
     });
   }
-
-  PALETTE_DEMO_ROLES.forEach(({ role, label, icon }) => {
-    if (role === currentRole) return;
-    commands.push({
-      id: `demo-${role}`, group: 'Actions', icon, label, meta: 'Demo',
-      keywords: `demo role switch ${role.replace('_', ' ')}`,
-      run: () => auth.loginAsDemo(role)
-    });
-  });
 
   commands.push({
     id: 'logout', group: 'Actions', icon: '🚪', label: 'Log out', meta: 'Session',

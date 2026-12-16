@@ -369,19 +369,16 @@ async function saveCustomerToDb(cust) {
 
 async function logAuditAction(orderNo, action, details = {}) {
   try {
-    const actorEmail = (typeof currentUser !== 'undefined' && currentUser?.email) || (typeof currentRole !== 'undefined' ? currentRole : 'system');
-    const actorId = (typeof currentUser !== 'undefined' && currentUser?.id) || null;
-    const actorRole = typeof currentRole !== 'undefined' ? currentRole : 'user';
+    // Audit rows are written server-side via the log_audit() RPC (migration 05).
+    // The database derives actor_id/email/role from the session, so a client
+    // can no longer spoof who performed an action.
     const cleanNo = orderNo ? String(orderNo).replace(/^#INV-/, '').replace(/^#/, '') : null;
-
-    await db.from('audit_logs').insert({
-      order_no: cleanNo,
-      action,
-      actor_id: actorId && !actorId.startsWith('demo-') ? actorId : null,
-      actor_email: actorEmail,
-      actor_role: actorRole,
-      details: typeof details === 'object' && details !== null ? details : { info: details }
+    const { error } = await db.rpc('log_audit', {
+      p_order_no: cleanNo,
+      p_action: action,
+      p_details: typeof details === 'object' && details !== null ? details : { info: details }
     });
+    if (error) console.warn('Audit logging note:', error.message || error);
   } catch (err) {
     // Audit logging is non-blocking; warn without interrupting the user workflow
     console.warn('Audit logging note:', err?.message || err);

@@ -11,14 +11,6 @@ const ROLE_LABELS = {
   analyst: 'Analyst'
 };
 
-function readStoredSession() {
-  try {
-    return JSON.parse(localStorage.getItem('kwr_demo_user') || 'null');
-  } catch (err) {
-    return null;
-  }
-}
-
 const LEGACY_INFO_STORAGE_KEY = 'kwr_hide_legacy_info';
 
 /* The legacy ingestion explainer is only guidance, so let it be dismissed to
@@ -61,7 +53,7 @@ function renderUserPanel() {
     roleEl.className = `role-badge ${currentRole}`;
   }
 
-  if (adminLink && !isAdmin) adminLink.style.display = 'none';
+  if (adminLink) adminLink.style.display = isAdmin ? '' : 'none';
 }
 
 (async function init() {
@@ -69,15 +61,7 @@ function renderUserPanel() {
   // explainer does not flash for users who dismissed it.
   initLegacyInfoBanner();
 
-  // Paint the header from the stored session first, so it never sits on "Loading..."
-  // while (or if) the Supabase round-trip resolves.
-  const storedSession = readStoredSession();
-  if (storedSession) {
-    currentUser = storedSession.user || storedSession.session?.user || null;
-    currentRole = storedSession.role || 'user';
-    renderUserPanel();
-  }
-
+  // The header is painted once the real Supabase session resolves below.
   let authData = null;
   try {
     authData = await auth.checkAuth();
@@ -216,9 +200,6 @@ function renderUserPanel() {
         break;
       case 'payout':
         processPayout();
-        break;
-      case 'demo':
-        auth.loginAsDemo(el.dataset.role);
         break;
       case 'logout':
         auth.logout();

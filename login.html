@@ -3,6 +3,8 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="referrer" content="strict-origin-when-cross-origin" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' https://cdn.jsdelivr.net; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; img-src 'self' data: blob:; connect-src 'self' https://zqqnoowtzijxxkmfphlk.supabase.co wss://zqqnoowtzijxxkmfphlk.supabase.co; object-src 'none'; base-uri 'self'; form-action 'self'" />
   <title>Login — Kitchenware Rentals</title>
   <link rel="icon" type="image/svg+xml" href="src/favicon.svg" />
   <link rel="apple-touch-icon" href="src/apple-touch-icon.png" />
@@ -39,24 +41,14 @@
       <button type="submit" class="btn">SIGN IN TO WORKSPACE</button>
     </form>
 
-    <div class="demo-section">
-      <p class="demo-title">⚡ Quick Demo Access by Role</p>
-      <div class="demo-grid">
-        <button type="button" data-demo-role="super_admin" class="demo-role-btn role-super">👑 Super Admin</button>
-        <button type="button" data-demo-role="data_entry" class="demo-role-btn role-data">📝 Data Entry</button>
-        <button type="button" data-demo-role="invoicing" class="demo-role-btn role-inv">🧾 Invoicing</button>
-        <button type="button" data-demo-role="analyst" class="demo-role-btn role-analyst">📊 Analyst</button>
-      </div>
-    </div>
-
     <div class="loading-overlay" id="loading">
       <div class="spinner"></div>
     </div>
   </div>
 
-  <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.120.0/dist/umd/supabase.js" integrity="sha384-52qrr4g2otI6DO3GY9aVkrMvpcIQmZsUFXzMF3SqV/x7cWDxfdXmNBaNj1lio1MV" crossorigin="anonymous"></script>
   <script src="js/db.js"></script>
-  <script src="js/auth.js?v=45"></script>
-  <script src="js/login.js?v=45"></script>
+  <script src="js/auth.js?v=46"></script>
+  <script src="js/login.js?v=46"></script>
 </body>
 </html>

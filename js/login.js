@@ -39,23 +39,13 @@ form.onsubmit = async (e) => {
   }
 };
 
-// Wire demo role buttons (event delegation / declarative listeners)
-document.querySelectorAll('[data-demo-role]').forEach(btn => {
-  btn.addEventListener('click', () => auth.loginAsDemo(btn.dataset.demoRole));
-});
-
-// Redirect if already logged in or demo specified in URL
+// Demo mode is gone. Remove any override stored by an older build, then send
+// users who already have a real Supabase session straight to the app.
 (async () => {
-  const urlParams = new URLSearchParams(window.location.search);
-  const demoParam = urlParams.get('demo');
-  if (demoParam === 'admin' || demoParam === 'user') {
-    auth.loginAsDemo(demoParam);
-    return;
-  }
-  const demoUser = localStorage.getItem('kwr_demo_user');
-  if (demoUser) {
-    window.location.href = postLoginUrl();
-    return;
+  try {
+    localStorage.removeItem('kwr_demo_user');
+  } catch (e) {
+    /* ignore */
   }
   const { data: { session } } = await db.auth.getSession();
   if (session) {
