@@ -389,9 +389,12 @@ async function logAuditAction(orderNo, action, details = {}) {
     // Audit rows are written server-side via the log_audit() RPC (migration 05).
     // The database derives actor_id/email/role from the session, so a client
     // can no longer spoof who performed an action.
-    const cleanNo = orderNo ? String(orderNo).replace(/^#INV-/, '').replace(/^#/, '') : null;
+    // Callers must pass the raw database order_no (see orderNoForRpc). Do not
+    // strip the display "#"/"INV-" here: orders may be stored as "0004",
+    // "INV-0004" or "LEG-0007", and the audit row must match the order.
+    const rawOrderNo = orderNo ? String(orderNo) : null;
     const { error } = await db.rpc('log_audit', {
-      p_order_no: cleanNo,
+      p_order_no: rawOrderNo,
       p_action: action,
       p_details: typeof details === 'object' && details !== null ? details : { info: details }
     });
@@ -527,6 +530,7 @@ function buildOrderPayload(inv) {
 function applyOrderRowToInvoice(inv, row) {
   if (!row) return;
   if (row.id) inv.dbId = row.id;
+  if (row.order_no) inv.orderNo = row.order_no;
   if (row.updated_at) inv.updatedAt = row.updated_at;
   if (row.order_no) inv.invoiceNo = formatInvoiceNo(row.order_no);
 }
@@ -674,6 +678,7 @@ function mapOrderRowToInvoice(order) {
     // with the invoice so a save can never fall back to matching by the
     // (non-unique) order_no. order_no itself is display-only now.
     dbId: order.id,
+    orderNo: order.order_no,
     updatedAt: order.updated_at,
     customerId: order.customer_id || undefined,
     date: order.order_date || (order.created_at ? order.created_at.split('T')[0] : '2026-09-26'),

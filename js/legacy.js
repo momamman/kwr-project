@@ -304,7 +304,7 @@ async function saveLegacyInvoice() {
 
     let auditResult = null;
     if (typeof logAuditAction === 'function') {
-      auditResult = await logAuditAction(savedRefNo, 'LEGACY_INGESTION', {
+      auditResult = await logAuditAction(orderNoForRpc(legacyInvoiceObj), 'LEGACY_INGESTION', {
         itemsCount: items.length,
         totalCost: grandTotal,
         dbId: legacyInvoiceObj.dbId,

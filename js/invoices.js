@@ -819,7 +819,7 @@ async function saveInvoice(status = 'CONFIRMED') {
 
     let auditResult = null;
     if (typeof logAuditAction === 'function') {
-      auditResult = await logAuditAction(savedNo, isEdit ? 'ORDER_UPDATED' : 'ORDER_CREATED', {
+      auditResult = await logAuditAction(orderNoForRpc(newInvoiceObj), isEdit ? 'ORDER_UPDATED' : 'ORDER_CREATED', {
         grandTotal,
         customerName,
         itemsCount: items.length,
@@ -926,7 +926,7 @@ async function updateInvoiceStatusFromModal(newStatus) {
   // the row version, and writes STATUS_CHANGE atomically. Only touch local
   // state after it confirms the write.
   const { data, error } = await db.rpc('update_order_status', {
-    p_order_no: activeSelectedInvoice.invoiceNo,
+    p_order_no: orderNoForRpc(activeSelectedInvoice),
     p_status: newStatus,
     p_expected_updated_at: activeSelectedInvoice.updatedAt || null
   });
@@ -1329,7 +1329,7 @@ async function saveRefundDetails() {
   // row version and writes PAYOUT_DETAILS_UPDATED atomically. Only touch local
   // state after it confirms the write.
   const { data, error } = await db.rpc('update_deposit_payout', {
-    p_order_no: inv.invoiceNo,
+    p_order_no: orderNoForRpc(inv),
     p_amount: details.amount,
     p_bank: {
       bankName: details.bankName,
@@ -1428,7 +1428,7 @@ async function processPayout() {
   // deposit ceiling and the row version, and records PAYOUT_RECORDED with the
   // payout actor atomically. Only touch local state after it confirms the write.
   const { data, error } = await db.rpc('record_deposit_payout', {
-    p_order_no: activeSelectedInvoice.invoiceNo,
+    p_order_no: orderNoForRpc(activeSelectedInvoice),
     p_amount: details.amount,
     p_bank: {
       bankName: details.bankName,
@@ -1494,7 +1494,7 @@ async function closePayoutTransaction(invoiceNo) {
   // and writes PAYOUT_CLOSED atomically. Only touch local state after it
   // confirms the write.
   const { data, error } = await db.rpc('close_payout', {
-    p_order_no: invoiceNo,
+    p_order_no: orderNoForRpc(inv),
     p_expected_updated_at: inv.updatedAt || null,
     p_balance_due: balanceDue
   });

@@ -822,7 +822,7 @@ async function approveReturnReview() {
   // gate and writes the audit row in the same transaction. Only touch local
   // state after it confirms the write.
   const { data, error } = await db.rpc('approve_return_review', {
-    p_order_no: inv.invoiceNo,
+    p_order_no: orderNoForRpc(inv),
     p_review: review,
     p_expected_updated_at: inv.updatedAt || null
   });
@@ -927,7 +927,7 @@ async function revokeReturnApproval() {
   // the admin role, the approved state and the expected row version, and it
   // appends the revocation plus an audit row atomically.
   const { data, error } = await db.rpc('revoke_return_review', {
-    p_order_no: inv.invoiceNo,
+    p_order_no: orderNoForRpc(inv),
     p_reason: reason,
     p_expected_updated_at: inv.updatedAt || null
   });
@@ -1267,7 +1267,7 @@ async function saveReturnAudit() {
   // allocation, and it resets any approval and writes RETURN_AUDIT_SAVED in
   // the same transaction. Only touch local state after it confirms the write.
   const { data, error } = await db.rpc('save_return_audit', {
-    p_order_no: inv.invoiceNo,
+    p_order_no: orderNoForRpc(inv),
     p_report: reportPayload,
     p_expected_updated_at: inv.updatedAt || null
   });
