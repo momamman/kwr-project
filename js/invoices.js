@@ -911,35 +911,36 @@ async function updateInvoiceStatusFromModal(newStatus) {
     return;
   }
 
-  activeSelectedInvoice.status = newStatus;
-  if (newStatus === 'RETURNED' && !activeSelectedInvoice.returnedAt) {
-    activeSelectedInvoice.returnedAt = new Date().toISOString();
+  // The database enforces the allowed roles, the RETURNED transition rules and
+  // the row version, and writes STATUS_CHANGE atomically. Only touch local
+  // state after it confirms the write.
+  const { data, error } = await db.rpc('update_order_status', {
+    p_order_no: activeSelectedInvoice.invoiceNo,
+    p_status: newStatus,
+    p_expected_updated_at: activeSelectedInvoice.updatedAt || null
+  });
+  if (error) {
+    showToast(`Could not update ${activeSelectedInvoice.invoiceNo} status: ${error.message}`, 'error');
+    return;
   }
-  // Leaving RETURNED invalidates the review: the payout gate must be
-  // re-established for the new return.
-  if (newStatus !== 'RETURNED') {
-    delete activeSelectedInvoice.returnReview;
-    if (activeSelectedInvoice.depositStatus !== 'REFUNDED') delete activeSelectedInvoice.refundAmount;
+  const row = Array.isArray(data) ? data[0] : data;
+  if (!row) {
+    showToast(`Could not update ${activeSelectedInvoice.invoiceNo} status: the database returned no row`, 'error');
+    return;
   }
+
+  activeSelectedInvoice.status = row.status || newStatus;
+  activeSelectedInvoice.returnedAt = row.returned_at || activeSelectedInvoice.returnedAt;
+  activeSelectedInvoice.returnReview = row.return_review || null;
+  activeSelectedInvoice.refundAmount = row.refund_amount !== null && row.refund_amount !== undefined
+    ? Number(row.refund_amount) : 0;
+  activeSelectedInvoice.updatedAt = row.updated_at || activeSelectedInvoice.updatedAt;
+
   persistMasterInvoices();
   renderAllInvoicesTable(MASTER_INVOICES);
   renderDepositsTable();
   if (typeof syncReturnReportAction === 'function') syncReturnReportAction(activeSelectedInvoice);
-  showToast(`Updated ${activeSelectedInvoice.invoiceNo} status to ${newStatus}`, 'success');
-
-  try {
-    if (typeof syncInvoiceToSupabase === 'function') {
-      await syncInvoiceToSupabase(activeSelectedInvoice);
-    } else {
-      const cleanNo = activeSelectedInvoice.invoiceNo.replace('#INV-', '').replace('#', '');
-      await db.from('orders').update({ status: newStatus }).eq('order_no', cleanNo);
-    }
-    if (typeof logAuditAction === 'function') {
-      logAuditAction(activeSelectedInvoice.invoiceNo, 'STATUS_CHANGE', { newStatus });
-    }
-  } catch (e) {
-    console.warn('Status update sync note:', e);
-  }
+  showToast(`Updated ${activeSelectedInvoice.invoiceNo} status to ${activeSelectedInvoice.status}`, 'success');
 }
 
 /* ── RENTAL DURATION CALCULATOR ─────────────────────────────────────────── */
@@ -1251,7 +1252,7 @@ function readRefundForm() {
   return { amount, bankName, accountNumber };
 }
 
-function saveRefundDetails() {
+async function saveRefundDetails() {
   if (currentRole !== 'super_admin' && currentRole !== 'admin') {
     showToast('Only Super Admin can edit payout details', 'error');
     return;
@@ -1270,58 +1271,103 @@ function saveRefundDetails() {
   const details = readRefundForm();
   if (!details) return;
 
-  const previousAmount = Number(activeSelectedInvoice.refundAmount) || 0;
-  activeSelectedInvoice.refundAmount = details.amount;
-  activeSelectedInvoice.refundBank = {
-    bankName: details.bankName,
-    accountNumber: details.accountNumber
-  };
-  activeSelectedInvoice.payoutDetailsUpdatedAt = new Date().toISOString();
+  const inv = activeSelectedInvoice;
+  const previousAmount = Number(inv.refundAmount) || 0;
+  const amountChanged = previousAmount !== details.amount;
+  const isPostPayout = inv.depositStatus === 'REFUNDED';
+  const approved = Number(inv.returnReview?.refundDue);
+  const currentAdjustment = inv.payoutAdjustment;
+  const now = new Date().toISOString();
+  const by = currentUser?.email || currentRole;
 
-  // Keep the payout trail and the paid amount in sync after a post-payout edit.
-  if (activeSelectedInvoice.depositStatus === 'REFUNDED' && previousAmount !== details.amount) {
-    const at = activeSelectedInvoice.payoutDetailsUpdatedAt;
-    const by = currentUser?.email || currentRole;
-    activeSelectedInvoice.payoutEditHistory = [
-      ...(Array.isArray(activeSelectedInvoice.payoutEditHistory) ? activeSelectedInvoice.payoutEditHistory : []),
-      { at, by, from: previousAmount, to: details.amount }
-    ];
-
-    const approved = Number(activeSelectedInvoice.returnReview?.refundDue);
-    const adjustment = activeSelectedInvoice.payoutAdjustment;
-
-    if (adjustment && Number.isFinite(approved) && Math.abs(approved - details.amount) <= 0.005) {
-      // The correction brings the payout back to the approved figure.
-      delete activeSelectedInvoice.payoutAdjustment;
-    } else if (adjustment) {
-      activeSelectedInvoice.payoutAdjustment = {
-        ...adjustment,
-        paidAmount: details.amount,
-        updatedAt: at,
-        updatedBy: by
-      };
+  let newAdjustment = currentAdjustment;
+  if (amountChanged) {
+    if (isPostPayout) {
+      if (currentAdjustment && Number.isFinite(approved) && Math.abs(approved - details.amount) <= 0.005) {
+        // The correction brings the payout back to the approved figure.
+        newAdjustment = null;
+      } else if (currentAdjustment) {
+        newAdjustment = {
+          ...currentAdjustment,
+          paidAmount: details.amount,
+          updatedAt: now,
+          updatedBy: by
+        };
+      } else if (Number.isFinite(approved) && Math.abs(approved - details.amount) > 0.005) {
+        newAdjustment = {
+          approvedAmount: approved,
+          paidAmount: details.amount,
+          reason: 'Paid amount corrected after payout',
+          at: now,
+          by
+        };
+      }
     } else if (Number.isFinite(approved) && Math.abs(approved - details.amount) > 0.005) {
-      activeSelectedInvoice.payoutAdjustment = {
+      // A pre-payout edit above the approved refund needs an audit trail.
+      newAdjustment = {
         approvedAmount: approved,
         paidAmount: details.amount,
-        reason: 'Paid amount corrected after payout',
-        at,
+        reason: 'Payout details corrected before payout',
+        at: now,
         by
       };
     }
   }
 
+  // The database enforces the admin role, RETURNED + HELD/REFUNDED state, the
+  // row version and writes PAYOUT_DETAILS_UPDATED atomically. Only touch local
+  // state after it confirms the write.
+  const { data, error } = await db.rpc('update_deposit_payout', {
+    p_order_no: inv.invoiceNo,
+    p_amount: details.amount,
+    p_bank: {
+      bankName: details.bankName,
+      accountNumber: details.accountNumber
+    },
+    p_expected_updated_at: inv.updatedAt || null,
+    p_adjustment: newAdjustment
+  });
+  if (error) {
+    showToast(`Could not save payout details: ${error.message}`, 'error');
+    return;
+  }
+  const row = Array.isArray(data) ? data[0] : data;
+  if (!row) {
+    showToast(`Could not save payout details for ${inv.invoiceNo}: the database returned no row`, 'error');
+    return;
+  }
+
+  inv.refundAmount = Number(row.refund_amount ?? details.amount);
+  inv.refundBank = row.refund_bank || {
+    bankName: details.bankName,
+    accountNumber: details.accountNumber
+  };
+  inv.payoutAdjustment = newAdjustment || undefined;
+  inv.payoutDetailsUpdatedAt = now;
+  if (isPostPayout && amountChanged) {
+    inv.payoutEditHistory = [
+      ...(Array.isArray(inv.payoutEditHistory) ? inv.payoutEditHistory : []),
+      { at: now, by, from: previousAmount, to: details.amount }
+    ];
+  }
+  inv.updatedAt = row.updated_at || inv.updatedAt;
+
   persistMasterInvoices();
   renderDepositsTable();
   renderAllInvoicesTable(MASTER_INVOICES);
   if (typeof renderServiceReport === 'function') renderServiceReport();
-  if (typeof syncInvoiceToSupabase === 'function') syncInvoiceToSupabase(activeSelectedInvoice);
-  showToast(`Payout details saved for ${activeSelectedInvoice.invoiceNo}`, 'success');
   closeRefundModal();
+
+  showToast(`Payout details saved for ${inv.invoiceNo}`, 'success');
 }
 
 async function processPayout() {
   if (!activeSelectedInvoice) return;
+
+  if (currentRole !== 'super_admin' && currentRole !== 'admin') {
+    showToast('Only Super Admin can record a payout', 'error');
+    return;
+  }
 
   if (activeSelectedInvoice.depositStatus === 'REFUNDED') {
     showToast('This deposit has already been refunded', 'error');
@@ -1357,49 +1403,55 @@ async function processPayout() {
     return;
   }
 
-  activeSelectedInvoice.refundAmount = details.amount;
-  activeSelectedInvoice.refundBank = {
+  const adjustment = differs
+    ? {
+        approvedAmount: approved,
+        paidAmount: details.amount,
+        reason,
+        at: new Date().toISOString(),
+        by: currentUser?.email || currentRole
+      }
+    : null;
+
+  // The database enforces the admin role, RETURNED + APPROVED state, the
+  // deposit ceiling and the row version, and records PAYOUT_RECORDED with the
+  // payout actor atomically. Only touch local state after it confirms the write.
+  const { data, error } = await db.rpc('record_deposit_payout', {
+    p_order_no: activeSelectedInvoice.invoiceNo,
+    p_amount: details.amount,
+    p_bank: {
+      bankName: details.bankName,
+      accountNumber: details.accountNumber
+    },
+    p_expected_updated_at: activeSelectedInvoice.updatedAt || null,
+    p_adjustment: adjustment
+  });
+  if (error) {
+    showToast(`Could not record payout: ${error.message}`, 'error');
+    return;
+  }
+  const row = Array.isArray(data) ? data[0] : data;
+  if (!row) {
+    showToast(`Could not record payout for ${activeSelectedInvoice.invoiceNo}: the database returned no row`, 'error');
+    return;
+  }
+
+  activeSelectedInvoice.refundAmount = Number(row.refund_amount ?? details.amount);
+  activeSelectedInvoice.refundBank = row.refund_bank || {
     bankName: details.bankName,
     accountNumber: details.accountNumber
   };
-  if (differs) {
-    activeSelectedInvoice.payoutAdjustment = {
-      approvedAmount: approved,
-      paidAmount: details.amount,
-      reason,
-      at: new Date().toISOString(),
-      by: currentUser?.email || currentRole
-    };
-  } else {
-    delete activeSelectedInvoice.payoutAdjustment;
-  }
-  activeSelectedInvoice.depositStatus = 'REFUNDED';
-  activeSelectedInvoice.refundedAt = new Date().toISOString();
-  activeSelectedInvoice.refundedBy = currentUser?.email || currentRole;
+  activeSelectedInvoice.depositStatus = row.deposit_status || 'REFUNDED';
+  activeSelectedInvoice.refundedAt = row.refunded_at || new Date().toISOString();
+  activeSelectedInvoice.refundedBy = row.refunded_by || currentUser?.email || currentRole;
+  activeSelectedInvoice.payoutAdjustment = adjustment || undefined;
+  activeSelectedInvoice.updatedAt = row.updated_at || activeSelectedInvoice.updatedAt;
 
   persistMasterInvoices();
   renderDepositsTable();
   renderAllInvoicesTable(MASTER_INVOICES);
   if (typeof renderServiceReport === 'function') renderServiceReport();
-
-  // Sync status and payout trail with Supabase
-  try {
-    if (typeof syncInvoiceToSupabase === 'function') {
-      await syncInvoiceToSupabase(activeSelectedInvoice);
-    } else {
-      const cleanNo = activeSelectedInvoice.invoiceNo.replace('#INV-', '').replace('#', '');
-      await db.from('orders').update({ deposit_status: 'REFUNDED' }).eq('order_no', cleanNo);
-    }
-    if (typeof logAuditAction === 'function') {
-      logAuditAction(activeSelectedInvoice.invoiceNo, 'PAYOUT_RECORDED', {
-        amount: details.amount,
-        bank: details.bankName,
-        adjustment: activeSelectedInvoice.payoutAdjustment || null
-      });
-    }
-  } catch (e) {
-    console.warn('Payout sync note:', e);
-  }
+  closeRefundModal();
 
   showToast(
     details.amount > 0
@@ -1407,7 +1459,6 @@ async function processPayout() {
       : `Nil refund recorded for ${activeSelectedInvoice.invoiceNo}`,
     'success'
   );
-  closeRefundModal();
 }
 
 /* A completed payout can be closed, which clears it from the payouts list. */
@@ -1427,22 +1478,32 @@ async function closePayoutTransaction(invoiceNo) {
   }
 
   const balanceDue = typeof returnBalanceDue === 'function' ? returnBalanceDue(inv) : 0;
-  inv.payoutClosed = true;
-  inv.payoutClosedAt = new Date().toISOString();
-  inv.payoutClosedBy = currentUser?.email || currentRole;
+
+  // The database enforces the admin role, the REFUNDED state, the row version
+  // and writes PAYOUT_CLOSED atomically. Only touch local state after it
+  // confirms the write.
+  const { data, error } = await db.rpc('close_payout', {
+    p_order_no: invoiceNo,
+    p_expected_updated_at: inv.updatedAt || null,
+    p_balance_due: balanceDue
+  });
+  if (error) {
+    showToast(`Could not close ${invoiceNo}: ${error.message}`, 'error');
+    return;
+  }
+  const row = Array.isArray(data) ? data[0] : data;
+  if (!row) {
+    showToast(`Could not close ${invoiceNo}: the database returned no row`, 'error');
+    return;
+  }
+
+  inv.payoutClosed = row.payout_closed ?? true;
+  inv.payoutClosedAt = row.payout_closed_at || new Date().toISOString();
+  inv.payoutClosedBy = row.payout_closed_by || currentUser?.email || currentRole;
+  inv.updatedAt = row.updated_at || inv.updatedAt;
   persistMasterInvoices();
   renderDepositsTable();
 
-  try {
-    if (typeof syncInvoiceToSupabase === 'function') {
-      await syncInvoiceToSupabase(inv);
-    }
-    if (typeof logAuditAction === 'function') {
-      logAuditAction(inv.invoiceNo, 'PAYOUT_CLOSED', { balanceDue });
-    }
-  } catch (e) {
-    console.warn('Close payout sync note:', e);
-  }
   if (balanceDue > 0) {
     showToast(
       `Transaction ${inv.invoiceNo} closed — ₦ ${balanceDue.toLocaleString('en-NG', { minimumFractionDigits: 2 })} balance remains flagged in All Invoices`,

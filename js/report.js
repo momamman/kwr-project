@@ -158,6 +158,21 @@ function returnReviewState(inv) {
   };
 }
 
+/* ── RETURN REVIEW / AUDIT AUTHORIZATION ────────────────────────────────────
+   The reviewer, the audit editor and every payout write are admin-only in the
+   UI, and the database enforces the same boundary (migration 06). These helpers
+   keep the messages consistent and stop non-admins from opening a control they
+   cannot use. */
+function isReturnAdmin() {
+  return currentRole === 'super_admin' || currentRole === 'admin';
+}
+
+function requireReturnAdmin(action) {
+  if (isReturnAdmin()) return true;
+  showToast(`Only Super Admin can ${action}`, 'error');
+  return false;
+}
+
 /* Merge the invoice with any audit previously saved on the record. */
 function buildReturnReport(inv) {
   if (!inv || typeof buildInvoicePrintView !== 'function') return null;
@@ -645,11 +660,16 @@ function renderServiceReport() {
 
   const editBtn = document.querySelector('#serviceReportModal [data-action="edit-return-audit"]');
   if (editBtn) {
-    editBtn.disabled = report.auditLocked;
-    editBtn.textContent = report.auditLocked ? '🔒 Audit locked' : '✏️ Edit audit';
-    editBtn.title = report.auditLocked
-      ? 'The audit is locked after the deposit payout'
-      : 'Edit the returned-items audit';
+    const canEdit = isReturnAdmin() && !report.auditLocked;
+    editBtn.disabled = !canEdit;
+    editBtn.textContent = report.auditLocked
+      ? '🔒 Audit locked'
+      : (isReturnAdmin() ? '✏️ Edit audit' : '🔒 Admin only');
+    editBtn.title = !isReturnAdmin()
+      ? 'Only Super Admin can edit the return audit'
+      : (report.auditLocked
+        ? 'The audit is locked after the deposit payout'
+        : 'Edit the returned-items audit');
   }
 
   const isAdmin = currentRole === 'super_admin' || currentRole === 'admin';
@@ -765,11 +785,8 @@ function closeReturnReview() {
   if (modal) modal.style.display = 'none';
 }
 
-function approveReturnReview() {
-  if (currentRole !== 'super_admin' && currentRole !== 'admin') {
-    showToast('Only Super Admin can approve a return', 'error');
-    return;
-  }
+async function approveReturnReview() {
+  if (!requireReturnAdmin('approve a return')) return;
   const inv = getInvoiceByNumber(returnReviewInvoiceNo || serviceReportInvoiceNo);
   if (!inv) {
     showToast('That invoice could not be found', 'error');
@@ -788,7 +805,7 @@ function approveReturnReview() {
   const finance = returnFinance(report);
   const refundDue = Math.max(0, finance.depositApplied - report.returnCharges);
 
-  inv.returnReview = {
+  const review = {
     status: 'APPROVED',
     reviewedAt: new Date().toISOString(),
     reviewedBy: currentUser?.email || currentRole,
@@ -798,21 +815,32 @@ function approveReturnReview() {
     refundDue,
     auditSignature: report.auditSignature
   };
-  inv.refundAmount = refundDue;
 
   const balanceDue = Math.max(0, report.returnCharges - finance.depositApplied);
 
+  // The database enforces the admin role, the RETURNED status, the review
+  // gate and writes the audit row in the same transaction. Only touch local
+  // state after it confirms the write.
+  const { data, error } = await db.rpc('approve_return_review', {
+    p_order_no: inv.invoiceNo,
+    p_review: review,
+    p_expected_updated_at: inv.updatedAt || null
+  });
+  if (error) {
+    showToast(`Could not approve ${inv.invoiceNo}: ${error.message}`, 'error');
+    return;
+  }
+  const row = Array.isArray(data) ? data[0] : data;
+  if (!row) {
+    showToast(`Could not approve ${inv.invoiceNo}: the database returned no row`, 'error');
+    return;
+  }
+
+  inv.returnReview = row.return_review || review;
+  inv.refundAmount = Number(row.refund_amount ?? refundDue) || 0;
+  inv.updatedAt = row.updated_at || inv.updatedAt;
+
   persistMasterInvoices();
-  if (typeof syncInvoiceToSupabase === 'function') {
-    syncInvoiceToSupabase(inv).catch(e => console.warn('Approve return sync note:', e));
-  }
-  if (typeof logAuditAction === 'function') {
-    logAuditAction(inv.invoiceNo, 'RETURN_REVIEW_APPROVED', {
-      refundDue,
-      returnCharges: report.returnCharges,
-      auditSignature: report.auditSignature
-    });
-  }
   closeReturnReview();
   if (serviceReportInvoiceNo === inv.invoiceNo) renderServiceReport();
   if (typeof renderDepositsTable === 'function') renderDepositsTable();
@@ -870,11 +898,8 @@ function closeReturnRevoke() {
   if (modal) modal.style.display = 'none';
 }
 
-function revokeReturnApproval() {
-  if (currentRole !== 'super_admin' && currentRole !== 'admin') {
-    showToast('Only Super Admin can revoke a return approval', 'error');
-    return;
-  }
+async function revokeReturnApproval() {
+  if (!requireReturnAdmin('revoke a return approval')) return;
   const inv = getInvoiceByNumber(returnRevokeInvoiceNo || serviceReportInvoiceNo);
   if (!inv) {
     showToast('That invoice could not be found', 'error');
@@ -897,35 +922,48 @@ function revokeReturnApproval() {
   }
 
   const previous = inv.returnReview;
-  inv.reviewRevocations = [
-    ...(Array.isArray(inv.reviewRevocations) ? inv.reviewRevocations : []),
-    {
-      at: new Date().toISOString(),
-      by: currentUser?.email || currentRole,
-      reason,
-      previous: {
-        reviewedAt: previous.reviewedAt || '',
-        reviewedBy: previous.reviewedBy || '',
-        notes: previous.notes || '',
-        returnCharges: Number(previous.returnCharges) || 0,
-        refundDue: Number(previous.refundDue) || 0,
-        auditSignature: previous.auditSignature || ''
-      }
-    }
-  ];
-  delete inv.returnReview;
-  delete inv.refundAmount;
+
+  // The database is the only writer for return_review/refund_amount: it checks
+  // the admin role, the approved state and the expected row version, and it
+  // appends the revocation plus an audit row atomically.
+  const { data, error } = await db.rpc('revoke_return_review', {
+    p_order_no: inv.invoiceNo,
+    p_reason: reason,
+    p_expected_updated_at: inv.updatedAt || null
+  });
+  if (error) {
+    showToast(`Could not revoke ${inv.invoiceNo}: ${error.message}`, 'error');
+    return;
+  }
+  const row = Array.isArray(data) ? data[0] : data;
+  if (!row) {
+    showToast(`Could not revoke ${inv.invoiceNo}: the database returned no row`, 'error');
+    return;
+  }
+
+  inv.returnReview = null;
+  inv.refundAmount = 0;
+  inv.reviewRevocations = Array.isArray(row.review_revocations)
+    ? row.review_revocations
+    : [
+        ...(Array.isArray(inv.reviewRevocations) ? inv.reviewRevocations : []),
+        {
+          at: new Date().toISOString(),
+          by: currentUser?.email || currentRole,
+          reason,
+          previous: {
+            reviewedAt: previous.reviewedAt || '',
+            reviewedBy: previous.reviewedBy || '',
+            notes: previous.notes || '',
+            returnCharges: Number(previous.returnCharges) || 0,
+            refundDue: Number(previous.refundDue) || 0,
+            auditSignature: previous.auditSignature || ''
+          }
+        }
+      ];
+  inv.updatedAt = row.updated_at || inv.updatedAt;
 
   persistMasterInvoices();
-  if (typeof syncInvoiceToSupabase === 'function') {
-    syncInvoiceToSupabase(inv).catch(e => console.warn('Revoke return sync note:', e));
-  }
-  if (typeof logAuditAction === 'function') {
-    logAuditAction(inv.invoiceNo, 'RETURN_REVIEW_REVOKED', {
-      reason,
-      revokedReview: previous
-    });
-  }
   closeReturnRevoke();
   if (serviceReportInvoiceNo === inv.invoiceNo) renderServiceReport();
   if (typeof renderDepositsTable === 'function') renderDepositsTable();
@@ -968,6 +1006,7 @@ function openReturnAudit(invoiceNo) {
     showToast('Open a returned invoice before recording an audit', 'error');
     return;
   }
+  if (!requireReturnAdmin('record or edit a return audit')) return;
   if (inv.status !== 'RETURNED') {
     showToast('The return audit is available once the invoice is marked RETURNED', 'error');
     return;
@@ -1177,7 +1216,8 @@ function updateReturnAuditPreview() {
     <div class="${finance.direction}"><span>${balanceText}</span><strong>${returnMoney(Math.abs(finance.net))}</strong></div>`;
 }
 
-function saveReturnAudit() {
+async function saveReturnAudit() {
+  if (!requireReturnAdmin('save a return audit')) return;
   const inv = getInvoiceByNumber(auditInvoiceNo);
   if (!inv) {
     showToast('That invoice could not be found', 'error');
@@ -1200,9 +1240,11 @@ function saveReturnAudit() {
     return;
   }
 
+  const hadApproval = Boolean(inv.returnReview && inv.returnReview.status === 'APPROVED');
+
   // Persist only the reviewed evidence; lost quantity and condition are
   // always derived from the buckets so they cannot drift out of sync.
-  inv.returnReport = {
+  const reportPayload = {
     recordedAt: new Date().toISOString(),
     serviceNotes: values.serviceNotes,
     items: values.items.map(item => ({
@@ -1218,27 +1260,38 @@ function saveReturnAudit() {
     otherAmount: values.otherAmount,
     otherLabel: values.otherLabel
   };
-  if (!inv.returnedAt) inv.returnedAt = new Date().toISOString();
-
-  // Editing the evidence invalidates any earlier sign-off, so the payout
-  // cannot ride on numbers the reviewer never saw.
-  const hadApproval = Boolean(inv.returnReview && inv.returnReview.status === 'APPROVED');
-  if (hadApproval) {
-    delete inv.returnReview;
-    if (inv.depositStatus !== 'REFUNDED') delete inv.refundAmount;
-  }
 
   const fromReview = returnAuditFromReview;
+
+  // The database enforces the admin role, the RETURNED status, the item
+  // allocation, and it resets any approval and writes RETURN_AUDIT_SAVED in
+  // the same transaction. Only touch local state after it confirms the write.
+  const { data, error } = await db.rpc('save_return_audit', {
+    p_order_no: inv.invoiceNo,
+    p_report: reportPayload,
+    p_expected_updated_at: inv.updatedAt || null
+  });
+  if (error) {
+    showToast(`Could not save the return audit: ${error.message}`, 'error');
+    return;
+  }
+  const row = Array.isArray(data) ? data[0] : data;
+  if (!row) {
+    showToast(`Could not save the return audit for ${inv.invoiceNo}: the database returned no row`, 'error');
+    return;
+  }
+
+  inv.returnReport = row.return_report || reportPayload;
+  inv.returnReview = (row.return_review && row.return_review.status) ? row.return_review : null;
+  inv.refundAmount = row.refund_amount !== null && row.refund_amount !== undefined
+    ? Number(row.refund_amount) : 0;
+  inv.reviewRevocations = Array.isArray(row.review_revocations)
+    ? row.review_revocations
+    : (Array.isArray(inv.reviewRevocations) ? inv.reviewRevocations : []);
+  inv.returnedAt = row.returned_at || inv.returnedAt || new Date().toISOString();
+  inv.updatedAt = row.updated_at || inv.updatedAt;
+
   persistMasterInvoices();
-  if (typeof syncInvoiceToSupabase === 'function') {
-    syncInvoiceToSupabase(inv).catch(e => console.warn('Return audit sync note:', e));
-  }
-  if (typeof logAuditAction === 'function') {
-    logAuditAction(inv.invoiceNo, 'RETURN_AUDIT_SAVED', {
-      itemsCount: values.items.length,
-      hadApprovalReset: hadApproval
-    });
-  }
   closeReturnAudit();
   if (serviceReportInvoiceNo === inv.invoiceNo) renderServiceReport();
   syncReturnReportAction(inv);
