@@ -733,13 +733,14 @@ async function saveInvoice(status = 'CONFIRMED') {
 
     // 2. Sync & persist customer details to DB customer table, keeping the id
     //    so the order is linked to the right customer.
-    const customerId = await saveCustomerToDb({
+    const customerResult = await saveCustomerToDb({
       name: customerName,
       telephone: phone,
       email: email,
       address: customerAddress,
       notes: `Customer created from Invoice ${invoiceNoForSave}`
     });
+    const customerId = customerResult && customerResult.id;
 
     const newInvoiceObj = {
       invoiceNo: invoiceNoForSave,
@@ -816,8 +817,9 @@ async function saveInvoice(status = 'CONFIRMED') {
     // Keep an audit-ready snapshot of every saved document for the print archive.
     if (typeof archiveInvoiceSnapshot === 'function') archiveInvoiceSnapshot(newInvoiceObj);
 
+    let auditResult = null;
     if (typeof logAuditAction === 'function') {
-      logAuditAction(savedNo, isEdit ? 'ORDER_UPDATED' : 'ORDER_CREATED', {
+      auditResult = await logAuditAction(savedNo, isEdit ? 'ORDER_UPDATED' : 'ORDER_CREATED', {
         grandTotal,
         customerName,
         itemsCount: items.length,
@@ -826,14 +828,23 @@ async function saveInvoice(status = 'CONFIRMED') {
       });
     }
 
+    const customerWarning = customerResult && !customerResult.ok
+      ? ` Note: the customer profile was not synced${customerResult.error ? ` (${customerResult.error.message})` : ''}.`
+      : '';
+
+    let message;
     if (renamed) {
-      showToast(
-        `Saved as ${savedNo} — another save took ${invoiceNo || 'the number on screen'} first, ` +
-        'so this invoice was given the next free number. No existing invoice was changed.',
-        'success'
-      );
+      message = `Saved as ${savedNo} — another save took ${invoiceNo || 'the number on screen'} first, ` +
+        'so this invoice was given the next free number. No existing invoice was changed.';
     } else {
-      showToast(`Invoice ${savedNo} saved & synced successfully!`, 'success');
+      message = `Invoice ${savedNo} saved & synced successfully!`;
+    }
+    if (customerWarning) message += customerWarning;
+    if (auditResult && !auditResult.ok) {
+      message += ` Audit entry failed: ${auditResult.error.message || auditResult.error}.`;
+      showToast(message, 'error');
+    } else {
+      showToast(message, 'success');
     }
 
     renderAllInvoicesTable(MASTER_INVOICES);

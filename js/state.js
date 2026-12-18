@@ -220,9 +220,12 @@ function persistMasterInvoices() {
 
 async function fetchCustomersFromSupabase() {
   try {
-    const { data, error } = await db.from('customers').select('*');
-    if (data && data.length > 0) {
-      MASTER_CUSTOMERS = data;
+    // Page the customer table too: a single select capped at 1000 would leave
+    // autocomplete missing customers past the first page.
+    const result = await fetchAllRows(db, 'customers', { select: '*', orderColumn: 'id' });
+    const rows = result.data || [];
+    if (rows.length > 0) {
+      MASTER_CUSTOMERS = rows;
     }
   } catch (e) {
     console.log('Customers fetch note:', e);
@@ -317,13 +320,16 @@ document.addEventListener('click', (e) => {
 });
 
 async function saveCustomerToDb(cust) {
-  if (!cust || !cust.name || !cust.name.trim()) return null;
+  if (!cust || !cust.name || !cust.name.trim()) {
+    return { id: null, ok: false, error: new Error('Customer name is required.') };
+  }
   const cleanName = cust.name.trim();
   try {
-    const { data: existing } = await db.from('customers')
+    const { data: existing, error: selectError } = await db.from('customers')
       .select('id, name, telephone, email, address')
       .ilike('name', cleanName)
       .limit(1);
+    if (selectError) throw selectError;
 
     if (existing && existing.length > 0) {
       const existingCust = existing[0];
@@ -332,9 +338,17 @@ async function saveCustomerToDb(cust) {
       if (cust.email && !existingCust.email) updatePayload.email = cust.email;
       if (cust.address && !existingCust.address) updatePayload.address = cust.address;
       if (Object.keys(updatePayload).length > 0) {
-        await db.from('customers').update(updatePayload).eq('id', existingCust.id);
+        const { error: updateError } = await db.from('customers')
+          .update(updatePayload)
+          .eq('id', existingCust.id);
+        if (updateError) {
+          console.warn('Customer DB update note:', updateError.message);
+          // The customer exists, so the invoice can still link to it, but the
+          // caller must know the new details were not persisted.
+          return { id: existingCust.id, ok: false, error: new Error(updateError.message) };
+        }
       }
-      return existingCust.id;
+      return { id: existingCust.id, ok: true };
     } else {
       const { data, error } = await db.from('customers').insert({
         name: cleanName,
@@ -346,25 +360,28 @@ async function saveCustomerToDb(cust) {
 
       if (error) {
         console.warn('Customer DB insert note:', error.message);
-      } else if (data && data[0]) {
-        MASTER_CUSTOMERS.unshift(data[0]);
-        return data[0].id;
+        return { id: null, ok: false, error: new Error(error.message) };
       }
+      if (data && data[0]) {
+        MASTER_CUSTOMERS.unshift(data[0]);
+        return { id: data[0].id, ok: true };
+      }
+      return { id: null, ok: false, error: new Error('The database did not return the customer record.') };
     }
   } catch (err) {
     console.warn('saveCustomerToDb error:', err);
+    // Local fallback for autocomplete only; the caller must not treat this as
+    // a database-synced customer.
+    if (!MASTER_CUSTOMERS.some(c => c.name && c.name.toLowerCase() === cleanName.toLowerCase())) {
+      MASTER_CUSTOMERS.unshift({
+        name: cleanName,
+        telephone: cust.telephone || '',
+        email: cust.email || '',
+        address: cust.address || ''
+      });
+    }
+    return { id: null, ok: false, error: err instanceof Error ? err : new Error(String(err)) };
   }
-
-  // Local fallback
-  if (!MASTER_CUSTOMERS.some(c => c.name && c.name.toLowerCase() === cleanName.toLowerCase())) {
-    MASTER_CUSTOMERS.unshift({
-      name: cleanName,
-      telephone: cust.telephone || '',
-      email: cust.email || '',
-      address: cust.address || ''
-    });
-  }
-  return null;
 }
 
 async function logAuditAction(orderNo, action, details = {}) {
@@ -378,10 +395,16 @@ async function logAuditAction(orderNo, action, details = {}) {
       p_action: action,
       p_details: typeof details === 'object' && details !== null ? details : { info: details }
     });
-    if (error) console.warn('Audit logging note:', error.message || error);
+    if (error) {
+      console.warn('Audit logging note:', error.message || error);
+      return { ok: false, error: new Error(error.message || String(error)) };
+    }
+    return { ok: true };
   } catch (err) {
-    // Audit logging is non-blocking; warn without interrupting the user workflow
+    // Return the failure so callers can warn; do not let a non-critical audit
+    // entry break the business write it accompanies.
     console.warn('Audit logging note:', err?.message || err);
+    return { ok: false, error: err instanceof Error ? err : new Error(String(err)) };
   }
 }
 
@@ -631,115 +654,156 @@ async function syncInvoiceToSupabase(inv, options = {}) {
   }
 }
 
+function mapOrderRowToInvoice(order) {
+  const isLegacy = order.is_legacy === true ||
+    order.order_type === 'legacy' ||
+    (order.notes && order.notes.includes('[LEGACY_INGESTION]')) ||
+    (order.order_no && String(order.order_no).startsWith('LEG-'));
+
+  const invNo = order.order_no
+    ? (order.order_no.startsWith('#')
+      ? order.order_no
+      : order.order_no.startsWith('LEG-')
+        ? `#${order.order_no}`
+        : `#INV-${String(order.order_no).padStart(4, '0')}`)
+    : `#INV-0000`;
+
+  return {
+    invoiceNo: invNo,
+    // Database identity + version are what edits are keyed on. They travel
+    // with the invoice so a save can never fall back to matching by the
+    // (non-unique) order_no. order_no itself is display-only now.
+    dbId: order.id,
+    updatedAt: order.updated_at,
+    customerId: order.customer_id || undefined,
+    date: order.order_date || (order.created_at ? order.created_at.split('T')[0] : '2026-09-26'),
+    // Hire period, so the due-date alerts survive a page load / device
+    // switch. Rows written before migration 04 have nulls here.
+    startDate: order.start_date || order.order_date || undefined,
+    endDate: order.end_date || undefined,
+    customerName: order.cust_name || order.placed_by || 'Customer',
+    phone: order.telephone || 'N/A',
+    email: order.email || 'N/A',
+    address: order.address || 'Local Delivery',
+    totalCost: order.grand_total || order.rental_total || 0,
+    subtotal: order.rental_total || 0,
+    caution: order.caution_dep || 0,
+    transport: order.transport || 0,
+    status: order.status || 'CONFIRMED',
+    depositStatus: order.deposit_status || 'HELD',
+    isLegacy: Boolean(isLegacy),
+    items: Array.isArray(order.items) ? order.items : [],
+    returnReport: order.return_report && typeof order.return_report === 'object' && Object.keys(order.return_report).length > 0
+      ? order.return_report : undefined,
+    returnReview: order.return_review && typeof order.return_review === 'object' && Object.keys(order.return_review).length > 0
+      ? order.return_review : undefined,
+    refundAmount: order.refund_amount !== null && order.refund_amount !== undefined
+      ? Number(order.refund_amount) : undefined,
+    refundBank: order.refund_bank && typeof order.refund_bank === 'object' && Object.keys(order.refund_bank).length > 0
+      ? order.refund_bank : undefined,
+    refundedAt: order.refunded_at || undefined,
+    refundedBy: order.refunded_by || undefined,
+    payoutAdjustment: order.payout_adjustment || undefined,
+    payoutClosed: Boolean(order.payout_closed),
+    payoutClosedAt: order.payout_closed_at || undefined,
+    payoutClosedBy: order.payout_closed_by || undefined,
+    returnedAt: order.returned_at || undefined,
+    reviewRevocations: Array.isArray(order.review_revocations) ? order.review_revocations : []
+  };
+}
+
+function findExistingInvoiceIndex(inv) {
+  if (!inv) return -1;
+  if (inv.dbId) {
+    const byId = MASTER_INVOICES.findIndex(i => i.dbId === inv.dbId);
+    if (byId !== -1) return byId;
+  }
+  // A local-only unsaved invoice can carry the same number as a remote row
+  // inserted after the local copy failed to store its dbId. Adopt that local
+  // copy instead of creating a duplicate; when both copies have a dbId, the
+  // dbId lookup above wins.
+  return MASTER_INVOICES.findIndex(i => !i.dbId && i.invoiceNo === inv.invoiceNo);
+}
+
 async function fetchInvoicesFromSupabase() {
+  const statusEl = document.getElementById('invoiceLoadStatus');
+  if (statusEl) {
+    statusEl.textContent = 'Loading invoices…';
+    statusEl.style.color = 'var(--muted)';
+  }
+
   try {
-  const { data, error, count } = await db.from('orders').select('*', { count: 'exact' });
-    if (error) {
-      console.error('Supabase invoice fetch failed:', error);
-      throw error;
+    const pageResult = await fetchAllRows(db, 'orders', { select: '*', orderColumn: 'id' });
+    const rawRows = pageResult.data || [];
+    const total = pageResult.count || rawRows.length;
+
+    if (rawRows.length === 0 && pageResult.reportedCount > 0) {
+      throw new Error(
+        `The orders table reports ${pageResult.reportedCount} rows but no rows were returned; ` +
+        'refusing to prune the local cache.'
+      );
     }
-    if (data && data.length > 0) {
-      data.forEach(order => {
-        const isLegacy = order.is_legacy === true ||
-          order.order_type === 'legacy' ||
-          (order.notes && order.notes.includes('[LEGACY_INGESTION]')) ||
-          (order.order_no && String(order.order_no).startsWith('LEG-'));
 
-        const invNo = order.order_no
-          ? (order.order_no.startsWith('#')
-            ? order.order_no
-            : order.order_no.startsWith('LEG-')
-              ? `#${order.order_no}`
-              : `#INV-${String(order.order_no).padStart(4, '0')}`)
-          : `#INV-0000`;
+    // Map the complete set before touching MASTER_INVOICES, so a mid-pagination
+    // failure cannot leave a half-merged or half-pruned local cache.
+    const mappedOrders = rawRows.map(mapOrderRowToInvoice);
 
-        const existingIdx = MASTER_INVOICES.findIndex(i => i.invoiceNo === invNo);
-        const mappedOrder = {
-          invoiceNo: invNo,
-          // Database identity + version are what edits are keyed on. They travel
-          // with the invoice so a save can never fall back to matching by the
-          // (non-unique) order_no. order_no itself is display-only now.
-          dbId: order.id,
-          updatedAt: order.updated_at,
-          customerId: order.customer_id || undefined,
-          date: order.order_date || (order.created_at ? order.created_at.split('T')[0] : '2026-09-26'),
-          // Hire period, so the due-date alerts survive a page load / device
-          // switch. Rows written before migration 04 have nulls here.
-          startDate: order.start_date || order.order_date || undefined,
-          endDate: order.end_date || undefined,
-          customerName: order.cust_name || order.placed_by || 'Customer',
-          phone: order.telephone || 'N/A',
-          email: order.email || 'N/A',
-          address: order.address || 'Local Delivery',
-          totalCost: order.grand_total || order.rental_total || 0,
-          subtotal: order.rental_total || 0,
-          caution: order.caution_dep || 0,
-          transport: order.transport || 0,
-          status: order.status || 'CONFIRMED',
-          depositStatus: order.deposit_status || 'HELD',
-          isLegacy: Boolean(isLegacy),
-          items: Array.isArray(order.items) ? order.items : [],
-          returnReport: order.return_report && typeof order.return_report === 'object' && Object.keys(order.return_report).length > 0
-            ? order.return_report : undefined,
-          returnReview: order.return_review && typeof order.return_review === 'object' && Object.keys(order.return_review).length > 0
-            ? order.return_review : undefined,
-          refundAmount: order.refund_amount !== null && order.refund_amount !== undefined
-            ? Number(order.refund_amount) : undefined,
-          refundBank: order.refund_bank && typeof order.refund_bank === 'object' && Object.keys(order.refund_bank).length > 0
-            ? order.refund_bank : undefined,
-          refundedAt: order.refunded_at || undefined,
-          refundedBy: order.refunded_by || undefined,
-          payoutAdjustment: order.payout_adjustment || undefined,
-          payoutClosed: Boolean(order.payout_closed),
-          payoutClosedAt: order.payout_closed_at || undefined,
-          payoutClosedBy: order.payout_closed_by || undefined,
-          returnedAt: order.returned_at || undefined,
-          reviewRevocations: Array.isArray(order.review_revocations) ? order.review_revocations : []
+    // Prune against the complete remote set. The old single query returned at
+    // most 1000 rows, so stale local rows survived forever.
+    pruneMissingRemoteInvoices(rawRows, total);
+
+    mappedOrders.forEach(mappedOrder => {
+      const existingIdx = findExistingInvoiceIndex(mappedOrder);
+      if (existingIdx !== -1) {
+        const local = MASTER_INVOICES[existingIdx];
+        MASTER_INVOICES[existingIdx] = {
+          ...local,
+          ...mappedOrder,
+          dbId: mappedOrder.dbId,
+          updatedAt: mappedOrder.updatedAt,
+          customerId: mappedOrder.customerId !== undefined ? mappedOrder.customerId : local.customerId,
+          startDate: mappedOrder.startDate || local.startDate,
+          endDate: mappedOrder.endDate || local.endDate,
+          returnReport: mappedOrder.returnReport || local.returnReport,
+          returnReview: mappedOrder.returnReview || local.returnReview,
+          refundAmount: mappedOrder.refundAmount !== undefined ? mappedOrder.refundAmount : local.refundAmount,
+          refundBank: mappedOrder.refundBank || local.refundBank,
+          refundedAt: mappedOrder.refundedAt || local.refundedAt,
+          refundedBy: mappedOrder.refundedBy || local.refundedBy,
+          payoutAdjustment: mappedOrder.payoutAdjustment || local.payoutAdjustment,
+          payoutClosed: mappedOrder.payoutClosed || local.payoutClosed,
+          returnedAt: mappedOrder.returnedAt || local.returnedAt,
+          reviewRevocations: mappedOrder.reviewRevocations.length > 0 ? mappedOrder.reviewRevocations : (local.reviewRevocations || [])
         };
+      } else {
+        MASTER_INVOICES.unshift(mappedOrder);
+      }
+    });
 
-        if (existingIdx !== -1) {
-          // Merge Supabase updates with existing local invoice.
-          // Identity columns always win over whatever the local copy had.
-          const local = MASTER_INVOICES[existingIdx];
-          MASTER_INVOICES[existingIdx] = {
-            ...local,
-            ...mappedOrder,
-            dbId: mappedOrder.dbId,
-            updatedAt: mappedOrder.updatedAt,
-            customerId: mappedOrder.customerId !== undefined ? mappedOrder.customerId : local.customerId,
-            // Same rule for the hire period: a pre-migration row returns null
-            // from the server and must not blank out a locally known end date.
-            startDate: mappedOrder.startDate || local.startDate,
-            endDate: mappedOrder.endDate || local.endDate,
-            // Keep local properties if Supabase record has null/undefined for returns/reviews
-            returnReport: mappedOrder.returnReport || local.returnReport,
-            returnReview: mappedOrder.returnReview || local.returnReview,
-            refundAmount: mappedOrder.refundAmount !== undefined ? mappedOrder.refundAmount : local.refundAmount,
-            refundBank: mappedOrder.refundBank || local.refundBank,
-            refundedAt: mappedOrder.refundedAt || local.refundedAt,
-            refundedBy: mappedOrder.refundedBy || local.refundedBy,
-            payoutAdjustment: mappedOrder.payoutAdjustment || local.payoutAdjustment,
-            payoutClosed: mappedOrder.payoutClosed || local.payoutClosed,
-            returnedAt: mappedOrder.returnedAt || local.returnedAt,
-            reviewRevocations: mappedOrder.reviewRevocations.length > 0 ? mappedOrder.reviewRevocations : (local.reviewRevocations || [])
-          };
-        } else {
-          MASTER_INVOICES.unshift(mappedOrder);
-        }
-      });
+    dedupeMasterInvoices();
+    persistMasterInvoices();
+    if (typeof renderAllInvoicesTable === 'function') renderAllInvoicesTable(MASTER_INVOICES);
+    if (typeof renderDepositsTable === 'function') renderDepositsTable();
+    if (typeof renderReturnAlerts === 'function') renderReturnAlerts();
+    if (typeof renderLegacyLogsTable === 'function') renderLegacyLogsTable();
+    if (typeof updateDashboardMetrics === 'function') updateDashboardMetrics();
 
-    pruneMissingRemoteInvoices(data, count);
-  dedupeMasterInvoices();
-      persistMasterInvoices();
-      if (typeof renderAllInvoicesTable === 'function') renderAllInvoicesTable(MASTER_INVOICES);
-      if (typeof renderDepositsTable === 'function') renderDepositsTable();
-      if (typeof renderReturnAlerts === 'function') renderReturnAlerts();
-      if (typeof renderLegacyLogsTable === 'function') renderLegacyLogsTable();
-      if (typeof updateDashboardMetrics === 'function') updateDashboardMetrics();
+    if (statusEl) {
+      const shown = rawRows.length;
+      if (pageResult.reportedCount != null && pageResult.reportedCount !== shown) {
+        statusEl.textContent = `Showing ${shown} invoices (reported total ${pageResult.reportedCount} — the table changed during load).`;
+      } else {
+        statusEl.textContent = `Showing ${shown} of ${total} invoices.`;
+      }
+      statusEl.style.color = 'var(--muted)';
     }
-    return { ok: true, count: data ? data.length : 0 };
+    return { ok: true, count: rawRows.length, total };
   } catch (e) {
-    console.error('Supabase invoice fetch note:', e);
+    console.error('Supabase invoice fetch failed:', e);
+    if (statusEl) {
+      statusEl.textContent = `Could not load invoices: ${e.message || e}`;
+      statusEl.style.color = '#b00020';
+    }
     return { ok: false, error: e };
   }
 }

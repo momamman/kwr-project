@@ -535,14 +535,21 @@ async function saveAlertSettings(policy, schedule) {
       { key: ALERT_SCHEDULE_KEY, value: cleanSchedule, updated_at: stamp, updated_by: actor }
     ], { onConflict: 'key' });
     if (error) throw error;
-    showToast('Late-fee policy saved', 'success');
   } catch (err) {
     console.error('Saving late-fee policy failed:', err);
     showToast('Saved on this device only — the server copy did not update (run migration 04)', 'error');
+    return;
   }
 
+  let auditResult = null;
   if (typeof logAuditAction === 'function') {
-    logAuditAction('SYSTEM', 'LATE_FEE_POLICY_UPDATED', { policy: cleanPolicy, schedule: cleanSchedule });
+    auditResult = await logAuditAction('SYSTEM', 'LATE_FEE_POLICY_UPDATED', { policy: cleanPolicy, schedule: cleanSchedule });
+  }
+
+  if (auditResult && !auditResult.ok) {
+    showToast(`Late-fee policy saved, but the audit entry failed: ${auditResult.error.message || auditResult.error}`, 'error');
+  } else {
+    showToast('Late-fee policy saved', 'success');
   }
 
   renderAlertSettingsForm();

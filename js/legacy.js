@@ -248,13 +248,14 @@ async function saveLegacyInvoice() {
     if (!refNo) throw new Error('The server did not return a legacy reference.');
 
     // 2. Sync & persist customer details to the Supabase customer table
-    const customerId = await saveCustomerToDb({
+    const customerResult = await saveCustomerToDb({
       name: customerName,
       telephone: phone,
       email: email,
       address: address,
       notes: `Legacy customer ingested from historical record ${refNo}`
     });
+    const customerId = customerResult && customerResult.id;
 
     // 3. Build local Master Invoice Object with isLegacy = true
     const legacyInvoiceObj = {
@@ -301,8 +302,9 @@ async function saveLegacyInvoice() {
     // Keep an audit-ready snapshot of every ingested document for the archive.
     if (typeof archiveInvoiceSnapshot === 'function') archiveInvoiceSnapshot(legacyInvoiceObj);
 
+    let auditResult = null;
     if (typeof logAuditAction === 'function') {
-      logAuditAction(savedRefNo, 'LEGACY_INGESTION', {
+      auditResult = await logAuditAction(savedRefNo, 'LEGACY_INGESTION', {
         itemsCount: items.length,
         totalCost: grandTotal,
         dbId: legacyInvoiceObj.dbId,
@@ -310,14 +312,23 @@ async function saveLegacyInvoice() {
       });
     }
 
+    const customerWarning = customerResult && !customerResult.ok
+      ? ` Note: the customer profile was not synced${customerResult.error ? ` (${customerResult.error.message})` : ''}.`
+      : '';
+
+    let message;
     if (previewRefNo && savedRefNo !== previewRefNo) {
-      showToast(
-        `Ingested as ${savedRefNo} — another ingestion took ${previewRefNo} first, ` +
-          'so this record was given the next free reference. Nothing existing was changed.',
-        'success'
-      );
+      message = `Ingested as ${savedRefNo} — another ingestion took ${previewRefNo} first, ` +
+        'so this record was given the next free reference. Nothing existing was changed.';
     } else {
-      showToast(`Legacy record ${savedRefNo} ingested and synced to Supabase!`, 'success');
+      message = `Legacy record ${savedRefNo} ingested and synced to Supabase!`;
+    }
+    if (customerWarning) message += customerWarning;
+    if (auditResult && !auditResult.ok) {
+      message += ` Audit entry failed: ${auditResult.error.message || auditResult.error}.`;
+      showToast(message, 'error');
+    } else {
+      showToast(message, 'success');
     }
 
     renderAllInvoicesTable(MASTER_INVOICES);
