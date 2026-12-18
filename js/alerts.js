@@ -346,12 +346,58 @@ function alertHasEmail(inv) {
   return email && email !== 'N/A' && /.+@.+\..+/.test(email);
 }
 
-/* ── SENDING (deep links today, provider API later) ────────────────────── */
+/* ── CHANNEL TARGETS ─────────────────────────────────────────────────────── */
+
+function alertChannelTarget(inv, channel, state, message) {
+  if (channel === 'whatsapp') {
+    if (!alertHasPhone(inv)) return { ok: false, reason: 'no_phone' };
+    const phone = alertWhatsAppPhone(inv.phone);
+    return {
+      ok: true,
+      newWindow: true,
+      url: `https://wa.me/${phone}?text=${encodeURIComponent(message)}`
+    };
+  }
+  if (channel === 'sms') {
+    if (!alertHasPhone(inv)) return { ok: false, reason: 'no_phone' };
+    const phone = alertSmsPhone(inv.phone);
+    // ?&body= is the form iOS and Android both accept.
+    return { ok: true, newWindow: false, url: `sms:${phone}?&body=${encodeURIComponent(message)}` };
+  }
+  if (channel === 'email') {
+    if (!alertHasEmail(inv)) return { ok: false, reason: 'no_email' };
+    const subject = state.kind === 'OVERDUE'
+      ? `Overdue return — ${inv.invoiceNo}`
+      : state.kind === 'DUE_TODAY'
+        ? `Return due today — ${inv.invoiceNo}`
+        : `Return reminder — ${inv.invoiceNo} due ${alertFormatDate(state.dueDate)}`;
+    return {
+      ok: true,
+      newWindow: false,
+      url: `mailto:${encodeURIComponent(inv.email)}?subject=${encodeURIComponent(subject)}&body=${encodeURIComponent(message)}`
+    };
+  }
+  return { ok: false, reason: 'unknown_channel' };
+}
+
+function openAlertChannel(inv, channel, message, state) {
+  const target = alertChannelTarget(inv, channel, state, message);
+  if (!target.ok) return false;
+  if (target.newWindow) {
+    const win = window.open(target.url, '_blank', 'noopener');
+    return Boolean(win);
+  }
+  window.location.href = target.url;
+  return true;
+}
+
+/* ── SENDING (share sheet with a JPEG invoice copy; deep-link fallback) ────── */
 
 /**
- * Launches the chosen channel for one invoice and records the attempt.
- * Swap the three launchXxx bodies for provider calls when going automated;
- * everything above this line stays identical.
+ * Sends one invoice reminder with a JPEG invoice copy. The primary path is the
+ * OS share sheet (navigator.share with files); the fallback downloads the JPEG
+ * and opens the channel deep link for manual attachment. The reminder log is
+ * written only after the share/download completes.
  */
 async function sendReminder(invoiceNo, channel) {
   const inv = typeof getInvoiceByNumber === 'function'
@@ -370,38 +416,7 @@ async function sendReminder(invoiceNo, channel) {
   const state = alertDueState(inv);
   const message = buildReminderMessage(inv, channel);
 
-  let launched = false;
-
-  if (channel === 'whatsapp') {
-    if (!alertHasPhone(inv)) {
-      showToast(`No usable phone number for ${inv.customerName || inv.invoiceNo}`, 'error');
-      return;
-    }
-    const phone = alertWhatsAppPhone(inv.phone);
-    window.open(`https://wa.me/${phone}?text=${encodeURIComponent(message)}`, '_blank', 'noopener');
-    launched = true;
-  } else if (channel === 'sms') {
-    if (!alertHasPhone(inv)) {
-      showToast(`No usable phone number for ${inv.customerName || inv.invoiceNo}`, 'error');
-      return;
-    }
-    const phone = alertSmsPhone(inv.phone);
-    // ?&body= is the form iOS and Android both accept.
-    window.location.href = `sms:${phone}?&body=${encodeURIComponent(message)}`;
-    launched = true;
-  } else if (channel === 'email') {
-    if (!alertHasEmail(inv)) {
-      showToast(`No usable email address for ${inv.customerName || inv.invoiceNo}`, 'error');
-      return;
-    }
-    const subject = state.kind === 'OVERDUE'
-      ? `Overdue return — ${inv.invoiceNo}`
-      : state.kind === 'DUE_TODAY'
-        ? `Return due today — ${inv.invoiceNo}`
-        : `Return reminder — ${inv.invoiceNo} due ${alertFormatDate(state.dueDate)}`;
-    window.location.href = `mailto:${encodeURIComponent(inv.email)}?subject=${encodeURIComponent(subject)}&body=${encodeURIComponent(message)}`;
-    launched = true;
-  } else if (channel === 'copy') {
+  if (channel === 'copy') {
     try {
       await navigator.clipboard.writeText(message);
       showToast('Reminder message copied — paste it into any channel', 'success');
@@ -409,17 +424,30 @@ async function sendReminder(invoiceNo, channel) {
       showToast('Could not copy — your browser blocked clipboard access', 'error');
       return;
     }
-    launched = true;
+    await logReminder(inv, state, channel, message);
+    return;
+  }
+
+  if (channel === 'whatsapp' || channel === 'sms') {
+    if (!alertHasPhone(inv)) {
+      showToast(`No usable phone number for ${inv.customerName || inv.invoiceNo}`, 'error');
+      return;
+    }
+  } else if (channel === 'email') {
+    if (!alertHasEmail(inv)) {
+      showToast(`No usable email address for ${inv.customerName || inv.invoiceNo}`, 'error');
+      return;
+    }
   } else {
     return;
   }
 
-  if (!launched) return;
+  const result = await sendAlertWithInvoice(inv, channel, message, {
+    openChannel: (inv, channel, message) => openAlertChannel(inv, channel, message, state),
+    toast: (msg, type) => showToast(msg, type)
+  });
 
-  if (channel !== 'copy') {
-    showToast(`Opening ${channel === 'whatsapp' ? 'WhatsApp' : channel === 'sms' ? 'SMS' : 'email'} for ${inv.customerName || inv.invoiceNo}…`, 'success');
-  }
-
+  if (!result.ok) return;
   await logReminder(inv, state, channel, message);
 }
 
@@ -682,11 +710,11 @@ function alertActionsCell(row) {
 
   return `
     <div class="alert-actions">
-      <button type="button" class="alert-icon-btn" title="Send on WhatsApp"
+      <button type="button" class="alert-icon-btn" title="Share WhatsApp reminder with invoice copy"
         data-alert-send="whatsapp" data-alert-inv="${no}"${dis(phoneOk)}>💬</button>
-      <button type="button" class="alert-icon-btn" title="Send by SMS"
+      <button type="button" class="alert-icon-btn" title="Share SMS reminder with invoice copy"
         data-alert-send="sms" data-alert-inv="${no}"${dis(phoneOk)}>✉️</button>
-      <button type="button" class="alert-icon-btn" title="Send by email"
+      <button type="button" class="alert-icon-btn" title="Share email reminder with invoice copy"
         data-alert-send="email" data-alert-inv="${no}"${dis(emailOk)}>📧</button>
       <button type="button" class="alert-icon-btn" title="Preview / copy message"
         data-alert-send="copy" data-alert-inv="${no}">📋</button>

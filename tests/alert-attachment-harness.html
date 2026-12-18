@@ -1,0 +1,232 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Return Alert invoice attachment harness</title>
+  <link rel="stylesheet" href="../css/main.css" />
+  <script src="https://cdn.jsdelivr.net/npm/html2canvas@1.4.1/dist/html2canvas.min.js"
+          integrity="sha384-ZZ1pncU3bQe8y31yfZdMFdSpttDoPmOZg2wguVK9almUodir1PghgT0eY7Mrty8H"
+          crossorigin="anonymous"></script>
+  <script src="https://cdn.jsdelivr.net/npm/qrcode-generator@1.4.4/qrcode.js"
+          integrity="sha384-8FWZA6BGMXhsfO+BLtrJK0We6gg5o1JyO8xQm6peWDEUs17ACA5ziE/NIAkl9z2k"
+          crossorigin="anonymous"></script>
+  <script src="../js/utils.js?v=69"></script>
+  <script src="../js/print.js?v=71"></script>
+  <script src="../js/alert-attachment.js?v=1"></script>
+  <script src="../js/alerts.js?v=3"></script>
+</head>
+<body>
+<pre id="out">running…</pre>
+<script>
+/* Deterministic invoice based on the attached Crust Clown / Marama Estate printout. */
+const MOCK_INVOICE = {
+  invoiceNo: '#INV-0004',
+  orderNo: 'INV-0004',
+  dbId: 'harness-4',
+  date: '2026-05-18',
+  startDate: '2026-05-18',
+  endDate: '2026-05-25',
+  status: 'OUT_ON_HIRE',
+  customerName: 'Crust Clown Marama Estate Abuja',
+  phone: '0803 000 0000',
+  email: 'events@crustclown.example',
+  address: 'Maya Event Centre, Abuja',
+  items: [
+    { desc: 'Highball Glass', qty: 100, price: 100, total: 70000 },
+    { desc: 'Dinner Plate', qty: 100, price: 150, total: 105000 },
+    { desc: 'Dinner Plate', qty: 100, price: 150, total: 105000 }
+  ],
+  subtotal: 280000,
+  vat: 21000,
+  caution: 100000,
+  transport: 40000,
+  totalCost: 441000
+};
+
+const MESSAGES = {
+  whatsapp: 'Hello Crust Clown Marama Estate Abuja, this is a reminder that invoice #INV-0004 is due back on 25 May 2026 — in 8 days. Please have the items cleaned and ready for collection and inspection.\n\nRef: #INV-0004\nKitchenware Rentals Ltd',
+  sms: 'Reminder: invoice #INV-0004 for Crust Clown Marama Estate Abuja is due back on 25 May 2026 (in 8 days). Have the items cleaned and ready for collection. Ref: #INV-0004. Kitchenware Rentals Ltd',
+  email: 'Hello Crust Clown Marama Estate Abuja,\n\nThis is a reminder that invoice #INV-0004 is due back on 25 May 2026 — in 8 days. Please have the items cleaned and ready for collection and inspection.\n\nRef: #INV-0004\nKitchenware Rentals Ltd'
+};
+
+function fileToDataUrl(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result));
+    reader.onerror = () => reject(reader.error || new Error('Could not read the file.'));
+    reader.readAsDataURL(file);
+  });
+}
+
+async function saveCapture(name, file) {
+  const dataUrl = await fileToDataUrl(file);
+  const base64 = dataUrl.slice(dataUrl.indexOf(',') + 1);
+  const response = await fetch('/__capture', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ name, data: base64 })
+  });
+  if (!response.ok) throw new Error(`Capture upload failed: ${response.status} ${await response.text()}`);
+  return response.json();
+}
+
+async function runCase(channel, mode, options = {}) {
+  const captured = { share: null, shareFile: null, opened: null, downloadFile: null, download: null, toasts: [] };
+  const useShare = mode === 'share';
+
+  navigator.canShare = data => {
+    captured.canShare = data;
+    return useShare;
+  };
+  navigator.share = useShare
+    ? async data => { captured.share = data; captured.shareFile = data.files && data.files[0]; }
+    : undefined;
+
+  window.open = url => { captured.opened = url; return null; };
+
+  const originalClick = HTMLAnchorElement.prototype.click;
+  HTMLAnchorElement.prototype.click = function () {
+    if (this.download) captured.download = { name: this.download, href: this.href };
+  };
+
+  const result = await sendAlertWithInvoice(MOCK_INVOICE, channel, MESSAGES[channel], {
+    buildAttachment: options.buildAttachment || buildInvoiceJpeg,
+    openChannel: (inv, ch, msg) => {
+      captured.opened = `custom:${ch}:${msg.slice(0, 60)}`;
+      return true;
+    },
+    canShare: data => { captured.canShare = data; return useShare; },
+    share: async data => { captured.share = data; captured.shareFile = data.files && data.files[0]; },
+    download: file => { captured.downloadFile = file; captured.download = { name: file.name, type: file.type, size: file.size }; },
+    toast: (msg, type) => captured.toasts.push({ msg, type })
+  });
+
+  const saved = [];
+  if (captured.shareFile) saved.push(await saveCapture(`${channel}-${mode}-share.jpg`, captured.shareFile));
+  if (captured.downloadFile) saved.push(await saveCapture(`${channel}-${mode}-download.jpg`, captured.downloadFile));
+
+  HTMLAnchorElement.prototype.click = originalClick;
+
+  return {
+    channel,
+    mode,
+    ok: result.ok,
+    resultMode: result.mode,
+    reason: result.reason || null,
+    launched: result.launched ?? null,
+    shareFile: captured.shareFile ? {
+      name: captured.shareFile.name,
+      type: captured.shareFile.type,
+      size: captured.shareFile.size,
+      bytes: captured.shareFile.size
+    } : null,
+    download: captured.download,
+    opened: captured.opened,
+    canShareData: captured.canShare ? {
+      fileName: captured.canShare.files && captured.canShare.files[0] && captured.canShare.files[0].name,
+      fileType: captured.canShare.files && captured.canShare.files[0] && captured.canShare.files[0].type,
+      textStart: String(captured.canShare.text || '').slice(0, 80)
+    } : null,
+    toasts: captured.toasts,
+    saved
+  };
+}
+
+async function runIntegration() {
+  const result = { targets: [], share: null, fallback: null };
+  const state = { kind: 'OVERDUE', dueDate: '2026-05-25', daysLate: 3, daysUntil: -24 };
+
+  for (const channel of ['whatsapp', 'sms', 'email']) {
+    const target = alertChannelTarget(MOCK_INVOICE, channel, state, MESSAGES[channel]);
+    result.targets.push({
+      channel,
+      ok: target.ok,
+      newWindow: target.newWindow,
+      url: target.url,
+      reason: target.reason || null
+    });
+  }
+
+  const noPhone = { ...MOCK_INVOICE, phone: 'N/A' };
+  const noEmail = { ...MOCK_INVOICE, email: 'N/A' };
+  const missingPhoneTarget = alertChannelTarget(noPhone, 'whatsapp', state, 'x');
+  const missingEmailTarget = alertChannelTarget(noEmail, 'email', state, 'x');
+  result.targets.push({ channel: 'whatsapp', ok: missingPhoneTarget.ok, reason: missingPhoneTarget.reason });
+  result.targets.push({ channel: 'email', ok: missingEmailTarget.ok, reason: missingEmailTarget.reason });
+
+  window.MASTER_INVOICES = [MOCK_INVOICE];
+  window.__logRows = [];
+  window.db = {
+    from: () => ({
+      insert: async row => {
+        window.__logRows.push(row);
+        return { error: null };
+      }
+    })
+  };
+  window.showToast = () => {};
+
+  // Full app path, share mode: the system share sheet must receive the JPEG.
+  let shareData = null;
+  navigator.canShare = data => { shareData = data; return true; };
+  navigator.share = async data => { shareData = data; };
+  await sendReminder('#INV-0004', 'whatsapp');
+  const shareLog = window.__logRows.at(-1);
+  result.share = {
+    ok: Boolean(shareData && shareData.files && shareData.files[0]),
+    fileName: shareData?.files?.[0]?.name || null,
+    fileType: shareData?.files?.[0]?.type || null,
+    size: shareData?.files?.[0]?.size || null,
+    textStart: String(shareData?.text || '').slice(0, 80),
+    log: shareLog ? { order_no: shareLog.order_no, channel: shareLog.channel, status: shareLog.status } : null
+  };
+
+  // Full app path, fallback: the JPEG is downloaded and the WhatsApp deep link opened.
+  let openUrl = null;
+  let downloadFile = null;
+  window.alertDownloadFile = file => { downloadFile = file; };
+  window.open = url => { openUrl = url; return {}; };
+  navigator.canShare = () => false;
+  navigator.share = undefined;
+  await sendReminder('#INV-0004', 'whatsapp');
+  const fallbackLog = window.__logRows.at(-1);
+  result.fallback = {
+    opened: openUrl,
+    openedIsWhatsApp: typeof openUrl === 'string' && openUrl.startsWith('https://wa.me/'),
+    download: downloadFile ? { name: downloadFile.name, type: downloadFile.type, size: downloadFile.size } : null,
+    log: fallbackLog ? { order_no: fallbackLog.order_no, channel: fallbackLog.channel, status: fallbackLog.status } : null
+  };
+
+  return result;
+}
+
+window.runHarness = async () => {
+  const cases = [];
+  const add = async (channel, mode, options) => {
+    try {
+      cases.push(await runCase(channel, mode, options));
+    } catch (err) {
+      cases.push({ channel, mode, error: err?.message || String(err) });
+    }
+  };
+
+  // Primary path: the system share sheet receives the JPEG for every channel.
+  await add('whatsapp', 'share');
+  await add('sms', 'share');
+  await add('email', 'share');
+
+  // Fallback path: the JPEG is downloaded and the channel deep link is opened.
+  await add('whatsapp', 'download');
+  await add('sms', 'download');
+  await add('email', 'download');
+
+  // Failure path: no invoice copy means no message and no channel launch.
+  await add('whatsapp', 'failure', {
+    buildAttachment: async () => { throw new Error('simulated capture failure'); }
+  });
+
+  return { invoice: MOCK_INVOICE.invoiceNo, cases, integration: await runIntegration() };
+};
+</script>
+</body>
+</html>
